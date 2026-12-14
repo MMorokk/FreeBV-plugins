@@ -1,0 +1,53 @@
+# Checks every listed package: hash, signature by the listed key, id,
+# version, kind, API and permissions must match, the plugin must load and
+# its source must be public. Nothing is signed here; publishers sign their
+# own packages.
+name: Check index
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "41 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # The checker from FREEBV_REGISTRY_REV if set, else the newest FreeBV
+      # commit; cached per commit so a new release is picked up.
+      - name: Pick freebv-registry-check version
+        id: rev
+        run: |
+          rev="${{ vars.FREEBV_REGISTRY_REV }}"
+          test -n "$rev" || rev=$(git ls-remote https://github.com/MMorokk/FreeBV HEAD | cut -f1)
+          echo "rev=$rev" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/freebv-registry-check
+          key: freebv-registry-check-${{ steps.rev.outputs.rev }}
+      - name: Install freebv-registry-check
+        run: |
+          test -x ~/.cargo/bin/freebv-registry-check || cargo install --locked \
+            --git https://github.com/MMorokk/FreeBV --rev ${{ steps.rev.outputs.rev }} \
+            freebv-plugin-host --bin freebv-registry-check
+      - name: Download packages
+        run: |
+          mkdir -p packages
+          jq -r '.plugins[].versions[] | select(.revoked == null) | "\(.sha256) \(.url)"' index.json |
+          while read -r sha url; do
+            case "$url" in https://*) ;; *) echo "::error::not https: $url"; exit 1 ;; esac
+            case "$sha" in *[!0-9a-f]*|"") echo "::error::bad sha256: $sha"; exit 1 ;; esac
+            curl -fsSL --max-filesize 67108864 -o "packages/$sha.fbvp" "$url" ||
+              echo "::warning::could not download $url"
+          done
+      - name: Check
+        run: |
+          set -o pipefail
+          freebv-registry-check index.json packages --official | tee -a "$GITHUB_STEP_SUMMARY"
